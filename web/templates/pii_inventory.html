@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}PII Inventory - AI Data Steward{% endblock %}
+{% block content %}
+  <h1>PII Inventory</h1>
+  <p class="muted">Every column classified as something other than NOT_PII -- the steward's actual worklist.</p>
+
+  {% if not findings %}
+    <p class="muted">No PII findings -- has scripts/run_steward.py been run yet?</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr><th>Table</th><th>Column</th><th>Category</th><th>Confidence</th><th>Reasoning</th></tr>
+    </thead>
+    <tbody>
+      {% for f in findings %}
+      <tr>
+        <td><a class="table-link" href="/table/{{ f.database }}/{{ f.schema }}/{{ f.table }}">{{ f.database }}.{{ f.schema }}.{{ f.table }}</a></td>
+        <td><code>{{ f.column }}</code></td>
+        <td><span class="pill pill-pii">{{ f.category }}</span></td>
+        <td>{{ "%.2f"|format(f.confidence) if f.confidence is not none else "-" }}</td>
+        <td class="muted">{{ f.reasoning }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% endblock %}

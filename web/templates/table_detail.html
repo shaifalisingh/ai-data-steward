@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}{{ table }} - AI Data Steward{% endblock %}
+{% block content %}
+  <p class="muted"><a class="table-link" href="/">&larr; back to search</a></p>
+  <h1>{{ database }}.{{ schema }}.{{ table }}</h1>
+
+  <div class="card">
+    <p><strong>Domain:</strong> {{ domain or "-" }}</p>
+    <p>{{ description }}</p>
+    <p class="muted">Generated {{ generated_at }} by {{ model }}</p>
+  </div>
+
+  <h2>Columns</h2>
+  <table>
+    <thead>
+      <tr><th>Column</th><th>Description</th><th>PII Category</th><th>Confidence</th><th>Live Tag</th></tr>
+    </thead>
+    <tbody>
+      {% for c in columns %}
+      <tr>
+        <td><code>{{ c.name }}</code></td>
+        <td>{{ c.description }}</td>
+        <td>
+          {% if c.pii_category and c.pii_category != "NOT_PII" %}
+            <span class="pill pill-pii">{{ c.pii_category }}</span>
+          {% else %}
+            <span class="pill pill-not-pii">NOT_PII</span>
+          {% endif %}
+        </td>
+        <td>{{ "%.2f"|format(c.pii_confidence) if c.pii_confidence is not none else "-" }}</td>
+        <td class="muted">{{ live_tags.get(c.name, "(no live tag)") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">"Live Tag" column is read straight from Snowflake's own TAG_REFERENCES_ALL_COLUMNS() at request time -- not a copy of the PII Category column above, a genuinely separate live query against Snowflake's tag system.</p>
+
+  <h2>Recommended Owner</h2>
+  <div class="card">
+    {% if owner %}
+      <p><strong>{{ owner.name }}</strong> -- {{ owner.access_count }} accesses in the last 90 days ({{ owner.distinct_users }} distinct user(s) accessed this table)</p>
+      {% if owner.caveat %}<p class="muted">{{ owner.caveat }}</p>{% endif %}
+    {% else %}
+      <p class="muted">No owner recommendation computed for this table.</p>
+    {% endif %}
+  </div>
+
+  <h2>Example Query</h2>
+  <div class="card">
+    {% if sql_example and sql_example.sql %}
+      <pre>{{ sql_example.sql }}</pre>
+      <p>{{ sql_example.explanation }}</p>
+      {% if sql_example.validated %}
+        <span class="pill pill-validated">VALIDATED against real Snowflake</span>
+      {% else %}
+        <span class="pill pill-not-validated">NOT VALIDATED</span>
+        <p class="muted">{{ sql_example.error }}</p>
+      {% endif %}
+    {% else %}
+      <p class="muted">No example query generated for this table.</p>
+    {% endif %}
+  </div>
+{% endblock %}

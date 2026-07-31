@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pure-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # snowflake-connector-python and cryptography are deliberately NOT
+      # installed here -- this project's live Snowflake key-pair credentials
+      # can't be safely held as secrets in a public repo, and a multi-GB
+      # local Ollama model can't run on a GitHub-hosted runner either. CI
+      # covers the pure-unit logic (JSON schema validation, retry logic,
+      # prompt construction, SQL escaping/guard, owner tie-break,
+      # identifier safety) -- the live Snowflake+Ollama integration is
+      # proven locally, with real output pasted into the README. Same
+      # category of limitation as client-onboarding-automation's
+      # un-applied Databricks stage, and the same CI-scoping precedent as
+      # langgraph-agent (which also can't run its local Ollama model in CI).
+      - run: pip install -r requirements-ci.txt
+
+      - name: pytest (pure-unit only -- no live Snowflake, no live Ollama)
+        run: pytest tests/ -v --ignore=tests/integration

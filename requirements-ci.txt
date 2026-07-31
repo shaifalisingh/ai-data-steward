@@ -1,0 +1,8 @@
+# CI-only subset -- deliberately excludes snowflake-connector-python and
+# cryptography. CI can't safely hold this project's live Snowflake key-pair
+# credentials in a public repo, and every pure-unit test mocks Ollama/Snowflake
+# rather than calling them live, so neither is needed to run tests/ here.
+# See README "Known limitations" for what CI does and doesn't cover.
+jsonschema>=4.23
+requests>=2.32
+pytest>=8.0
