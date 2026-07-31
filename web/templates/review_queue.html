@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Review Queue - AI Data Steward{% endblock %}
+{% block content %}
+  <h1>Review Queue</h1>
+  <p class="muted">PII classifications below the confidence threshold sit here instead of being written straight to Snowflake's COMMENT/TAG metadata. Nothing here has touched production metadata yet.</p>
+
+  {% if not pending %}
+    <p class="muted" style="margin-top: 24px;">No pending items. Every classification this run was either confident enough to auto-apply, or NOT_PII.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr><th>Table</th><th>Column</th><th>Proposed</th><th>Confidence</th><th>Reasoning</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+      {% for p in pending %}
+      <tr>
+        <td><a class="table-link" href="/table/{{ p.database }}/{{ p.schema }}/{{ p.table }}">{{ p.database }}.{{ p.schema }}.{{ p.table }}</a></td>
+        <td><code>{{ p.column }}</code></td>
+        <td><span class="pill pill-pii">{{ p.proposed_category }}</span></td>
+        <td>{{ "%.2f"|format(p.confidence) }}</td>
+        <td class="muted">{{ p.reasoning }}</td>
+        <td>
+          <form class="inline" method="post" action="/review/{{ p.id }}/approve">
+            <input type="text" class="small" name="reviewer" placeholder="your name">
+            <button type="submit">Approve</button>
+          </form>
+          <form class="inline" method="post" action="/review/{{ p.id }}/reject">
+            <input type="text" class="small" name="reviewer" placeholder="your name">
+            <button type="submit" class="reject">Reject</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% endblock %}

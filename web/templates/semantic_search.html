@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Semantic Search - AI Data Steward{% endblock %}
+{% block content %}
+  <h1>Semantic Search</h1>
+  <p class="muted">Embeds your query with the same local model (nomic-embed-text) used to embed every table description, then ranks tables by real cosine similarity via Snowflake's native VECTOR_COSINE_SIMILARITY -- not a keyword match.</p>
+  <form method="get" action="/semantic">
+    <input type="text" name="q" placeholder="e.g. which tables contain customer emails?" value="{{ query }}" style="width: 420px;">
+    <button type="submit">Search</button>
+  </form>
+
+  {% if query and not results %}
+    <p class="muted" style="margin-top: 24px;">No results -- has scripts/run_steward.py's embeddings stage been run?</p>
+  {% elif results %}
+  <table>
+    <thead>
+      <tr><th>Table</th><th>Similarity</th><th>Embedded Text</th></tr>
+    </thead>
+    <tbody>
+      {% for r in results %}
+      <tr>
+        <td><a class="table-link" href="/table/{{ r.database }}/{{ r.schema }}/{{ r.table }}">{{ r.database }}.{{ r.schema }}.{{ r.table }}</a></td>
+        <td>{{ "%.3f"|format(r.similarity) }}</td>
+        <td class="muted">{{ r.text }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% endblock %}

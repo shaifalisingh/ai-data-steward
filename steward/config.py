@@ -9,6 +9,10 @@ from dataclasses import dataclass
 
 QUERY_TAG = "ai_data_steward"
 
+# PII classifications below this confidence go to the review queue
+# instead of being written straight to Snowflake's COMMENT/TAG metadata.
+REVIEW_CONFIDENCE_THRESHOLD = 0.85
+
 PII_CATEGORIES = [
     "NAME", "EMAIL", "PHONE", "ADDRESS", "NATIONAL_ID", "FINANCIAL",
     "DEVICE_OR_NETWORK_ID", "DATE_OF_BIRTH", "OTHER_DIRECT_IDENTIFIER",

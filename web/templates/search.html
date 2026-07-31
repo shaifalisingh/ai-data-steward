@@ -13,7 +13,7 @@
   {% else %}
   <table>
     <thead>
-      <tr><th>Table</th><th>Domain</th><th>Description</th></tr>
+      <tr><th>Table</th><th>Domain</th><th>Description</th><th>AI Readiness</th></tr>
     </thead>
     <tbody>
       {% for t in tables %}
@@ -21,6 +21,13 @@
         <td><a class="table-link" href="/table/{{ t.database }}/{{ t.schema }}/{{ t.table }}">{{ t.database }}.{{ t.schema }}.{{ t.table }}</a></td>
         <td>{{ t.domain or "-" }}</td>
         <td>{{ t.description }}</td>
+        <td>
+          {% if t.readiness is not none %}
+            <span class="readiness {% if t.readiness >= 90 %}readiness-high{% elif t.readiness >= 60 %}readiness-mid{% else %}readiness-low{% endif %}">{{ t.readiness }}%</span>
+          {% else %}
+            <span class="muted">-</span>
+          {% endif %}
+        </td>
       </tr>
       {% endfor %}
     </tbody>

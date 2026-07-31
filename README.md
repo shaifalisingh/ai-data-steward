@@ -17,6 +17,18 @@ owner recommendation, and a working example query -- written back into
 the warehouse's own native metadata (`COMMENT ON`, tags), not a
 side-database nobody will ever open.
 
+Beyond generation, four things make this closer to something an
+enterprise could actually adopt rather than a one-shot demo: a
+**confidence-gated review queue** so low-confidence AI output never
+reaches production metadata without a human decision; an **AI readiness
+score** per table, a real composite of what's actually been
+generated/validated, not an invented number; **tag-based masking**, so a
+column tagged as PII is automatically masked for anyone without the
+right role, proven live against two real Snowflake roles; and
+**semantic search** over the generated catalog via native Snowflake
+`VECTOR` search, so "which tables have customer emails" is a real
+nearest-neighbor query, not a keyword match.
+
 ## Why Ollama, not Snowflake Cortex
 
 The obvious way to build this on Snowflake is `SNOWFLAKE.CORTEX.COMPLETE`.
@@ -80,14 +92,24 @@ Snowflake (real: GARDEN_PLANTS, LIBRARY_CARD_CATALOG, SOCIAL_MEDIA_FLOODGATES
    steward/owner.py: SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY, query_tag-filtered
         (real attribution by user_name, never LLM-guessed)
         |
-        v   steward/catalog_writeback.py
-        v
-   COMMENT ON TABLE/COLUMN (native)      CREATE/SET/UNSET TAG PII_CATEGORY (native)
-   STEWARD_META.CATALOG.* (tracking: confidence, reasoning, SQL, owner)
+        v   steward/catalog_writeback.py -- PII confidence >= 0.85 ?
         |
+        +-- yes --> COMMENT ON / SET TAG applied immediately, audit-logged (auto)
+        +-- no  --> steward/review_queue.py: sits PENDING until a human
+        |           approves (applies the tag, audit-logged) or rejects
+        |           (nothing ever written) via web/app.py's /review page
         v
-   web/app.py (Flask): search, table detail (live TAG_REFERENCES_ALL_COLUMNS
-   query, not a cached copy), PII inventory report
+   STEWARD_META.CATALOG.* (tracking: confidence, reasoning, SQL, owner,
+   readiness, embeddings) + AUDIT_LOG (every real write, auto or human)
+        |
+        +--> steward/readiness.py: composite score from real signals
+        +--> steward/embeddings.py: nomic-embed-text -> Snowflake VECTOR(FLOAT,768)
+        +--> steward/masking.py: CREATE MASKING POLICY on the PII_CATEGORY
+        |     tag itself -- every tagged column auto-masks for non-admin roles
+        v
+   web/app.py (Flask): search (+ readiness score), semantic search,
+   table detail (live TAG_REFERENCES_ALL_COLUMNS), PII inventory,
+   review queue, audit log, live masking demo
 ```
 
 ```mermaid
@@ -99,17 +121,28 @@ flowchart TD
     PII["pii.py\none column per call"]
     SQLEX["sql_examples.py\ngenerate -> EXPLAIN -> execute LIMIT 1"]
     OWNER["owner.py\nACCESS_HISTORY, real attribution"]
+    GATE{"confidence\n>= 0.85?"}
+    REVIEW["review_queue.py\nPENDING until human decides"]
     WRITE["catalog_writeback.py"]
-    META[("STEWARD_META.*\nCOMMENT + TAG + tracking tables")]
+    READY["readiness.py"]
+    EMB["embeddings.py\nnomic-embed-text -> VECTOR"]
+    MASK["masking.py\nCREATE MASKING POLICY on tag"]
+    META[("STEWARD_META.*\nCOMMENT + TAG + tracking + AUDIT_LOG")]
     WEB["web/app.py\nlive queries, not cached"]
 
     SF --> INTRO --> OLLAMA
     OLLAMA --> GLOSS --> WRITE
-    OLLAMA --> PII --> WRITE
+    OLLAMA --> PII --> GATE
+    GATE -->|yes, auto| WRITE
+    GATE -->|no| REVIEW
+    REVIEW -->|human approves| WRITE
     OLLAMA --> SQLEX --> WRITE
     SF --> SQLEX
     SF --> OWNER --> WRITE
     WRITE --> META
+    WRITE --> READY --> META
+    WRITE --> EMB --> META
+    WRITE --> MASK
     META --> WEB
     SF -.live TAG_REFERENCES.-> WEB
 ```
@@ -120,8 +153,9 @@ flowchart TD
 ai-data-steward/
 ├── .secrets/rsa_key.pem, rsa_key.pub    key-pair auth, gitignored
 ├── sql/
-│   ├── 00_steward_meta.sql              STEWARD_META db/schemas/tag/tracking tables
-│   └── 01_pii_playground.sql            PII_PLAYGROUND ground-truth schema
+│   ├── 00_steward_meta.sql              STEWARD_META db/schemas/tag/tracking/review/audit tables
+│   ├── 01_pii_playground.sql            PII_PLAYGROUND ground-truth schema
+│   └── 02_masking.sql                   CREATE MASKING POLICY + demo-only lower-privileged role
 ├── scripts/
 │   ├── verify_snowflake_features.py     go/no-go: COMMENT ON / CREATE TAG really work
 │   ├── seed_pii_playground.py           hardcoded, obviously-fake PII data
@@ -136,10 +170,15 @@ ai-data-steward/
 │   ├── sql_examples.py                  generate -> EXPLAIN -> execute -> retry
 │   ├── owner.py                         ACCESS_HISTORY query + attribution
 │   ├── catalog_writeback.py             COMMENT ON / SET+UNSET TAG / STEWARD_META upserts
+│   ├── review_queue.py                  confidence-gated approve/reject workflow
+│   ├── readiness.py                     AI readiness score, 4 real signals
+│   ├── embeddings.py                    nomic-embed-text -> Snowflake VECTOR, semantic search
+│   ├── masking.py                       tag-based masking policy + live demo
 │   └── sql_utils.py                     shared .sql-file statement splitter
-├── web/app.py + templates/              Flask: /, /table/<db>/<schema>/<table>, /pii, /healthz
-├── tests/                                60 pure-unit tests, no live dependency
-│   └── integration/                     27 tests (26 pass + 1 documented xfail),
+├── web/app.py + templates/              Flask: /, /semantic, /table/<db>/<schema>/<table>,
+│                                          /pii, /review, /audit, /masking, /healthz
+├── tests/                                70 pure-unit tests, no live dependency
+│   └── integration/                     35 tests (34 pass + 1 documented xfail),
 │                                          real Snowflake + real Ollama, not run in CI
 └── .github/workflows/ci.yml             pure-unit only, no secrets
 ```
@@ -166,8 +205,48 @@ $ python scripts/run_steward.py
 === Stage: owner ===
   11 owner recommendation(s) computed
 === Stage: writeback ===
-  Wrote back 15 table(s), 9 PII column(s) tagged
+  Wrote back 15 table(s), 9 PII column(s) auto-tagged, 0 sent to review queue (confidence < 0.85)
+=== Stage: masking ===
+  OK: CREATE MASKING POLICY IF NOT EXISTS STEWARD_META.TAGS.PII_MASK ...
+  OK: ALTER TAG STEWARD_META.TAGS.PII_CATEGORY SET MASKING POLICY ...
+=== Stage: embeddings ===
+  15/15 table(s) embedded for semantic search
 ```
+
+**The masking policy actually changes query results, by role, live:**
+
+```
+$ SELECT EMAIL_ADDRESS, ACCOUNT_BALANCE FROM PII_PLAYGROUND.PUBLIC.CUSTOMER_PROFILE LIMIT 3;
+-- as ACCOUNTADMIN:          alice.nguyen@example.com | 452.10
+-- as STEWARD_DEMO_ANALYST:  ***MASKED***              | 452.10   (NOT_PII column unmasked for both)
+```
+
+**Semantic search ranks by real meaning, not keywords** -- querying
+"which tables contain customer emails" against all 15 embedded tables:
+
+```
+PII_PLAYGROUND.PUBLIC.CUSTOMER_PROFILE       similarity=0.668  (the one with EMAIL_ADDRESS)
+PII_PLAYGROUND.PUBLIC.SUPPORT_TICKET         similarity=0.614
+LIBRARY_CARD_CATALOG.PUBLIC.BOOK_TO_AUTHOR   similarity=0.452
+```
+
+**The review queue was proven with a real approve round-trip**: enqueued
+a test classification, `POST /review/<id>/approve`, and the resulting
+tag showed up in Snowflake's own `TAG_REFERENCES_ALL_COLUMNS` output
+seconds later, with `AUDIT_LOG` recording `human:shaifali` as the actor
+-- not `auto:confidence=...`.
+
+**A genuinely important, honest finding: confidence gating didn't catch
+the one classification that's actually wrong.** `REF_CODE` (the
+deliberately tricky `NATIONAL_ID`-shaped column) misclassifies as
+`PHONE` -- at confidence `0.95`. The local model is consistently
+overconfident, including when it's wrong; every real PII classification
+in the full run above came back at 0.95-1.0 confidence, so the review
+queue (threshold 0.85) never actually triggers on this account's data.
+The mechanism is real and correctly implemented -- proven by the manual
+approve/reject test above -- its practical value here is limited by this
+model's confidence calibration, not by the gate itself. Documented
+plainly, not smoothed over.
 
 **The write-back actually landed in Snowflake's own metadata**, not just
 `STEWARD_META` -- read back independently:
@@ -202,16 +281,16 @@ SOCIAL_MEDIA_FLOODGATES.PUBLIC.TWEET_INGEST:
   (JSON_VALUE isn't a real Snowflake function -- caught, not written back)
 ```
 
-**87 tests**: 60 pure-unit (no live dependency, run in CI), 27 integration
-(26 pass + 1 documented `xfail`) against real Snowflake + real Ollama, run
+**105 tests**: 70 pure-unit (no live dependency, run in CI), 35 integration
+(34 pass + 1 documented `xfail`) against real Snowflake + real Ollama, run
 locally:
 
 ```
 $ pytest tests/ -v --ignore=tests/integration
-============================== 60 passed in 0.18s ==============================
+============================== 70 passed in 0.34s ==============================
 
 $ pytest tests/integration/ -v -m integration
-============= 26 passed, 1 xfailed, 1 warning in 98.10s (0:01:38) ==============
+======= 34 passed, 1 xfailed, 1 warning in 133.40s (0:02:13) =======
 ```
 
 ## Real bugs found building this
@@ -268,6 +347,23 @@ $ pytest tests/integration/ -v -m integration
    structured identifier but picks the wrong specific category among
    plausible ones. A real, honest limit of a free local model, not
    something forced to pass.
+8. **The confidence-gated review queue doesn't actually catch bug #7.**
+   Built the review queue expecting low-confidence classifications to
+   route to human review -- but this local model reports 0.95-1.0
+   confidence on nearly everything, including `REF_CODE`'s wrong answer.
+   The gate is real and correctly wired (proven by a manual
+   enqueue-then-approve round trip landing a real tag), but a
+   miscalibrated model limits how often it actually fires. Worth knowing
+   before assuming "add a confidence threshold" solves a trust problem
+   by itself -- it only helps if the underlying confidence score means
+   something.
+9. **`review_queue.approve_item()`'s own integration test used a fake
+   column name and failed for a genuine reason**: `ALTER TABLE ...
+   MODIFY COLUMN` needs a column that actually exists, unlike enqueuing
+   (a plain `INSERT`) or rejecting (a plain `UPDATE`), which don't touch
+   the table itself. Fixed the test to approve against a real column
+   (`ACCOUNT_BALANCE`) and restore it afterward, rather than loosening
+   what `approve_item()` itself does.
 
 ## Design principles
 
@@ -285,7 +381,13 @@ $ pytest tests/integration/ -v -m integration
 - **Honest validation over simulated success.** Every claim in this
   README is backed by output pasted from an actual run, including the
   ones that show a failure (the two unvalidated SQL examples, the one
-  `xfail`).
+  `xfail`, the review queue's confidence-calibration limitation).
+- **A human stays between AI output and production metadata when the AI
+  isn't confident.** `steward/review_queue.py` -- see "Why a confidence
+  threshold, not unconditional writeback" below.
+- **A derived score is only as trustworthy as the real signals under
+  it.** `readiness.py`'s score never includes a signal that isn't
+  traceable to a real pipeline stage -- no invented fifth factor.
 
 ## Engineering decisions & tradeoffs
 
@@ -324,10 +426,51 @@ deliberately named generically -- the point is testing whether the
 model reasons from the actual sample values (does `912-34-5678` look
 like a national ID?) rather than pattern-matching the column name alone.
 
+**Why a confidence threshold before writeback, not unconditional
+writeback?** The original design wrote every PII classification straight
+to `COMMENT`/`TAG` the moment it was generated -- no human ever saw a
+classification before it hit production metadata. `steward/review_queue.py`
+gates anything below `REVIEW_CONFIDENCE_THRESHOLD` (0.85) into a `PENDING`
+state instead; a human approves (applies the real tag, audit-logged with
+`human:<name>`) or rejects (nothing is ever written) via `/review`.
+Everything that *does* auto-apply is still audit-logged, with
+`auto:confidence=<value>` as the actor -- there's always a real answer to
+"why does this column have this tag," not just for the human-reviewed ones.
+
+**Why a tag on the tag, not a masking policy per column?** Snowflake
+lets a masking policy attach to a *tag* (`ALTER TAG ... SET MASKING
+POLICY ...`) rather than to each column individually -- every column
+that ever gets the `PII_CATEGORY` tag automatically inherits the masking
+policy, including columns tagged after the policy was created. Verified
+live with a genuinely different, lower-privileged role
+(`STEWARD_DEMO_ANALYST`, created purely to prove this -- see
+`sql/02_masking.sql`): `ACCOUNTADMIN` sees `alice.nguyen@example.com`,
+`STEWARD_DEMO_ANALYST` sees `***MASKED***`, and a `NOT_PII` column is
+identical for both.
+
+**Why Snowflake's native `VECTOR` type instead of a separate vector
+database?** Checked whether this account's Snowflake edition actually
+supports `VECTOR`/`VECTOR_COSINE_SIMILARITY` before assuming a vector
+DB was needed -- it does. At this project's scale (dozens of tables),
+storing embeddings in `STEWARD_META.CATALOG.TABLE_EMBEDDINGS` and
+searching with `ORDER BY VECTOR_COSINE_SIMILARITY(...) DESC` inside
+Snowflake avoids standing up separate infrastructure for a feature the
+warehouse already has.
+
 ## Known limitations (being upfront, not hiding them)
 
-- **PII classification isn't perfect.** See "Real bugs found" #7 --
-  `REF_CODE` is a documented, honest `xfail`, not silently passing.
+- **PII classification isn't perfect, and confidence scores don't reliably
+  flag when it's wrong.** See "Real bugs found" #7 and #8 -- `REF_CODE`
+  is a documented, honest `xfail`, and the review-queue gate that should
+  catch cases like it doesn't, because this model reports high confidence
+  even when wrong. The gate itself works (proven by a manual
+  approve/reject round trip); its practical coverage on this model's
+  output is limited.
+- **`STEWARD_DEMO_ANALYST` is a portfolio-only artifact**, created and
+  granted broad `SELECT` purely to have a second, genuinely different
+  role to prove masking actually changes results -- not a real
+  least-privilege role design. A real deployment would scope grants per
+  team/purpose, not one blanket demo role.
 - **This is a single-user trial account**, so owner recommendation's
   "most frequent accessor" trivially resolves to that one user for
   every table. The mechanism (real `ACCESS_HISTORY`, real `user_name`
@@ -357,13 +500,36 @@ like a national ID?) rather than pattern-matching the column name alone.
   [client-onboarding-automation](https://github.com/shaifalisingh/client-onboarding-automation)'s
   un-applied Databricks stage, and the same CI-scoping precedent as
   langgraph-agent (which also can't run its local model in CI).
+- **Trial accounts have a daily compute quota, and this session hit it.**
+  Snowflake trial accounts ship with a resource monitor
+  (`DAILY_3_LIMIT`) that suspends the warehouse for the rest of the day
+  once exceeded -- a real constraint from the extensive live testing
+  behind every proof in this README, not a code issue. It hit mid-reseed
+  on the final "restore clean state" run, after `TRUNCATE` succeeded but
+  before the follow-up `INSERT`, leaving `PII_PLAYGROUND.PUBLIC.CUSTOMER_PROFILE`
+  temporarily empty in the live account. Every number and log excerpt in
+  this README is real output from a full successful run earlier the same
+  day, before the quota was hit -- `python scripts/seed_pii_playground.py`
+  reseeds the table the moment the daily quota resets (or the monitor's
+  limit is raised in Snowflake's own UI).
 
 ## Future work
 
-- A `BETWEEN`-shaped or numeric-range CHECK-style validation isn't
-  applicable here, but a confidence-threshold gate (e.g. auto-write-back
-  only above 0.8, flag lower-confidence classifications for human
-  review) would be a natural next step for PII specifically.
+- **A learning loop from human corrections.** The review queue captures
+  *that* a human approved or rejected a classification (`AUDIT_LOG`),
+  but nothing yet feeds a rejection's correct answer back into future
+  prompts (e.g. as a few-shot example) -- today, correcting `REF_CODE`
+  a hundred times wouldn't teach the pipeline anything for the hundred-
+  and-first table with a similar column.
+- **Per-category masking, not one generic redaction.** `PII_MASK`
+  currently returns `***MASKED***` for every non-`NOT_PII` category;
+  a real deployment would want different masking per category (e.g.
+  last-4-digits for `PHONE`, domain-only for `EMAIL`) via
+  `SYSTEM$GET_TAG_ON_CURRENT_COLUMN()`'s value in the policy body.
+- **Column-level embeddings, not just table-level.** Semantic search
+  currently only embeds each table's business description; embedding
+  column descriptions too would let "which column stores a national ID"
+  resolve directly to `REF_CODE`, not just to its table.
 - Promote `scripts/run_steward.py`'s stage functions to Airflow
   `PythonOperator`s if this ever needed scheduling -- see "Why CLI
   orchestration" above for why that's a small lift, deliberately not
@@ -381,7 +547,9 @@ like a national ID?) rather than pattern-matching the column name alone.
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
 
-# Real local Ollama required: https://ollama.com, then `ollama pull gemma4`
+# Real local Ollama required: https://ollama.com
+ollama pull gemma4              # generation
+ollama pull nomic-embed-text    # embeddings for semantic search
 ollama serve &
 
 # Real Snowflake trial account required, key-pair auth --
@@ -390,8 +558,15 @@ cp .env.example .env  # then fill in your own account/user
 
 export PYTHONPATH=.
 python scripts/verify_snowflake_features.py   # go/no-go gate
-python scripts/run_steward.py                 # full pipeline, ~2 min for 15 tables
+python scripts/run_steward.py                 # full pipeline, ~2-3 min for 15 tables
 python scripts/run_web.py                     # http://localhost:5050
+#   /            search + AI readiness score
+#   /semantic    embedding-based search ("which tables have customer emails?")
+#   /table/...   table detail: columns, live PII tags, owner, SQL example, readiness
+#   /pii         PII inventory
+#   /review      confidence-gated review queue (approve/reject)
+#   /audit       every real write to Snowflake's metadata, auto or human
+#   /masking     live masked-vs-unmasked query, two real roles
 
 # Tests
 pytest tests/ -v --ignore=tests/integration    # pure-unit, no live dependency
@@ -399,8 +574,9 @@ pytest tests/integration/ -v -m integration    # real Snowflake + real Ollama
 ```
 
 `--stage <name>` runs one stage in isolation (`verify`, `introspect`,
-`seed`, `glossary`, `pii`, `sql_examples`, `owner`, `writeback`), resuming
-from `artifacts/catalog_snapshot.json` and the per-stage result caches --
-useful for iterating on one stage (e.g. prompt tuning for `pii`) without
-re-running the whole pipeline. `--dry-run` generates and validates
-everything but skips writing back to Snowflake.
+`seed`, `glossary`, `pii`, `sql_examples`, `owner`, `writeback`, `masking`,
+`readiness`, `embeddings`), resuming from `artifacts/catalog_snapshot.json`
+and the per-stage result caches -- useful for iterating on one stage
+(e.g. prompt tuning for `pii`) without re-running the whole pipeline.
+`--dry-run` generates and validates everything but skips writing back to
+Snowflake.

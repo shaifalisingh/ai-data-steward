@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Masking Demo - AI Data Steward{% endblock %}
+{% block content %}
+  <h1>Tag-Based Masking, Live</h1>
+  <p class="muted">A masking policy is attached to the PII_CATEGORY tag itself (not to individual columns) -- Snowflake auto-applies it to every column carrying that tag. The exact same query, run as two different real Snowflake roles, right now:</p>
+
+  <div class="card">
+    <p><strong>Columns:</strong> {% for c in result.columns %}<code>{{ c }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+  </div>
+
+  <h2>As ACCOUNTADMIN (sees real data)</h2>
+  <table>
+    <thead><tr>{% for c in result.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+    <tbody>
+      {% for row in result.as_accountadmin %}
+      <tr>{% for val in row %}<td>{{ val }}</td>{% endfor %}</tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>As STEWARD_DEMO_ANALYST (masked)</h2>
+  <table>
+    <thead><tr>{% for c in result.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+    <tbody>
+      {% for row in result.as_steward_demo_analyst %}
+      <tr>{% for val in row %}<td>{{ val }}</td>{% endfor %}</tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <p class="muted">Non-PII columns (e.g. ACCOUNT_BALANCE) are identical in both -- only columns actually tagged PII get masked.</p>
+{% endblock %}

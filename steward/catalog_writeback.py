@@ -13,6 +13,7 @@ idempotent via DELETE (scoped per table) + INSERT.
 Never GRANT OWNERSHIP anywhere -- "recommended owner" is metadata, never
 a real privilege transfer.
 """
+import uuid
 from datetime import datetime, timezone
 
 from steward.config import PII_CATEGORIES
@@ -147,6 +148,74 @@ def upsert_owner_recommendation(conn, rec: OwnerRecommendation) -> None:
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (rec.database_name, rec.schema_name, rec.table_name, rec.recommended_owner,
              rec.access_count_90d, rec.distinct_queries_90d, rec.total_distinct_users_90d, rec.caveat, _now()),
+        )
+        conn.commit()
+    finally:
+        cur.close()
+
+
+def upsert_readiness_score(conn, table: TableMetadata, readiness: dict) -> None:
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "DELETE FROM STEWARD_META.CATALOG.READINESS_SCORES "
+            "WHERE database_name=%s AND schema_name=%s AND table_name=%s",
+            (table.database_name, table.schema_name, table.table_name),
+        )
+        cur.execute(
+            "INSERT INTO STEWARD_META.CATALOG.READINESS_SCORES "
+            "(database_name, schema_name, table_name, has_description, pii_coverage, has_owner, sql_validated, readiness_score, computed_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (table.database_name, table.schema_name, table.table_name, readiness["has_description"],
+             readiness["pii_coverage"], readiness["has_owner"], readiness["sql_validated"],
+             readiness["readiness_score"], _now()),
+        )
+        conn.commit()
+    finally:
+        cur.close()
+
+
+def upsert_table_embedding(conn, table: TableMetadata, embedded_text: str, embedding: list[float], model: str) -> None:
+    # snowflake-connector-python has no native VECTOR bind parameter, so
+    # this builds the literal by hand -- every value is validated as a
+    # finite float first (defense in depth: these come from a model, not
+    # literally user input, but the same identifier-safety discipline
+    # used elsewhere in this project applies here too, not just to SQL identifiers).
+    for x in embedding:
+        if not isinstance(x, (int, float)) or x != x or x in (float("inf"), float("-inf")):
+            raise ValueError(f"Refusing to build a VECTOR literal from a non-finite value: {x!r}")
+
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "DELETE FROM STEWARD_META.CATALOG.TABLE_EMBEDDINGS "
+            "WHERE database_name=%s AND schema_name=%s AND table_name=%s",
+            (table.database_name, table.schema_name, table.table_name),
+        )
+        vector_literal = "[" + ",".join(str(x) for x in embedding) + "]"
+        cur.execute(
+            f"INSERT INTO STEWARD_META.CATALOG.TABLE_EMBEDDINGS "
+            f"(database_name, schema_name, table_name, embedded_text, embedding, model, computed_at) "
+            f"SELECT %s, %s, %s, %s, {vector_literal}::VECTOR(FLOAT, 768), %s, %s",
+            (table.database_name, table.schema_name, table.table_name, embedded_text, model, _now()),
+        )
+        conn.commit()
+    finally:
+        cur.close()
+
+
+def write_audit_log(conn, action: str, table: TableMetadata, column_name: str | None, detail: str, actor: str) -> None:
+    """Append-only -- every real write to Snowflake's own metadata,
+    auto-approved or human-approved, gets one row here. Never deleted or
+    updated after the fact."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO STEWARD_META.CATALOG.AUDIT_LOG "
+            "(id, action, database_name, schema_name, table_name, column_name, detail, actor, occurred_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (str(uuid.uuid4()), action, table.database_name, table.schema_name, table.table_name,
+             column_name, detail, actor, _now()),
         )
         conn.commit()
     finally:

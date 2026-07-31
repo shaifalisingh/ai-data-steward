@@ -25,15 +25,19 @@ from dataclasses import asdict
 
 from steward import catalog_writeback as cw
 from steward import owner as owner_mod
+from steward import review_queue
 from steward import sql_examples as sql_examples_mod
-from steward.config import artifacts_dir, ollama_model, target_databases
+from steward.config import REVIEW_CONFIDENCE_THRESHOLD, artifacts_dir, ollama_model, target_databases
+from steward.embeddings import embed_and_store_for_tables
 from steward.glossary import generate_glossary_for_tables
 from steward.introspect import crawl, load_snapshot, write_snapshot
+from steward.masking import apply_masking_policy
 from steward.models import GenerationResult, OwnerRecommendation, SqlExampleResult
 from steward.pii import classify_pii_for_tables
+from steward.readiness import compute_and_store_readiness_scores
 from steward.snowflake_client import connect
 
-STAGES = ["verify", "introspect", "seed", "glossary", "pii", "sql_examples", "owner", "writeback"]
+STAGES = ["verify", "introspect", "seed", "glossary", "pii", "sql_examples", "owner", "writeback", "masking", "readiness", "embeddings"]
 
 
 def _snapshot_path() -> str:
@@ -133,6 +137,27 @@ def _run_sql_examples(tables):
     return results
 
 
+def _run_masking():
+    print("=== Stage: masking ===")
+    conn = connect()
+    try:
+        for line in apply_masking_policy(conn):
+            print(f"  OK: {line}")
+    finally:
+        conn.close()
+
+
+def _run_embeddings(tables, glossary_results):
+    print("=== Stage: embeddings ===")
+    conn = connect()
+    try:
+        count = embed_and_store_for_tables(conn, tables, glossary_results)
+    finally:
+        conn.close()
+    print(f"  {count}/{len(tables)} table(s) embedded for semantic search")
+    return count
+
+
 def _run_owner():
     print("=== Stage: owner ===")
     conn = connect()
@@ -150,6 +175,7 @@ def _run_writeback(tables, glossary_results, pii_results, sql_results, owner_rec
     conn = connect()
     model = ollama_model()
     pii_columns_found = 0
+    pending_review_count = 0
     try:
         for table in tables:
             g = glossary_results.get(table.qualified_name)
@@ -163,9 +189,20 @@ def _run_writeback(tables, glossary_results, pii_results, sql_results, owner_rec
             if p and p.success:
                 for c in p.data.get("classifications", []):
                     category = c["pii_category"]
-                    if category != "NOT_PII":
+                    confidence = c["confidence"]
+                    if category != "NOT_PII" and confidence >= REVIEW_CONFIDENCE_THRESHOLD:
                         pii_columns_found += 1
                         cw.apply_pii_tag(conn, table, c["column_name"], category)
+                        cw.write_audit_log(
+                            conn, "PII_TAG_APPLIED", table, c["column_name"],
+                            f"Auto-applied: {category}", f"auto:confidence={confidence:.2f}",
+                        )
+                    elif category != "NOT_PII":
+                        # Below REVIEW_CONFIDENCE_THRESHOLD -- goes to the
+                        # review queue instead of straight to Snowflake's
+                        # metadata. See steward/review_queue.py.
+                        review_queue.enqueue_for_review(conn, table, c["column_name"], category, confidence, c["reasoning"])
+                        pending_review_count += 1
                     else:
                         # A column reclassified back to NOT_PII must have
                         # any stale tag from an earlier run cleared too --
@@ -177,9 +214,13 @@ def _run_writeback(tables, glossary_results, pii_results, sql_results, owner_rec
                         col_description = next(
                             (cc["description"] for cc in g.data.get("columns", []) if cc["column_name"] == c["column_name"]), None
                         )
+                    # COLUMN_METADATA always records what the AI proposed,
+                    # whether or not it was confident enough to auto-apply --
+                    # the web UI's "PII Category" column is the proposal,
+                    # "Live Tag" is what's actually enforced in Snowflake.
                     cw.upsert_column_metadata(
                         conn, table, c["column_name"], col_description,
-                        category, c["confidence"], c["reasoning"], model,
+                        category, confidence, c["reasoning"], model,
                     )
 
         for result in sql_results:
@@ -188,8 +229,11 @@ def _run_writeback(tables, glossary_results, pii_results, sql_results, owner_rec
             cw.upsert_owner_recommendation(conn, rec)
     finally:
         conn.close()
-    print(f"  Wrote back {len(tables)} table(s), {pii_columns_found} PII column(s) tagged")
-    return pii_columns_found
+    print(
+        f"  Wrote back {len(tables)} table(s), {pii_columns_found} PII column(s) auto-tagged, "
+        f"{pending_review_count} sent to review queue (confidence < {REVIEW_CONFIDENCE_THRESHOLD})"
+    )
+    return pii_columns_found, pending_review_count
 
 
 def main():
@@ -239,10 +283,21 @@ def main():
         owner_recs = _load_dataclass_list(OwnerRecommendation, "owner_results")
 
     if "writeback" in stages and not args.dry_run:
-        pii_found = _run_writeback(tables, glossary_results, pii_results, sql_results, owner_recs)
+        pii_found, pending_review = _run_writeback(tables, glossary_results, pii_results, sql_results, owner_recs)
         summary["pii_columns_found"] = pii_found
+        summary["pending_review"] = pending_review
     elif args.dry_run:
         print("=== Stage: writeback SKIPPED (--dry-run) ===")
+
+    if "masking" in stages:
+        _run_masking()
+
+    if "readiness" in stages:
+        readiness_scores = compute_and_store_readiness_scores(tables, glossary_results, pii_results, sql_results, owner_recs)
+        summary["readiness_scores"] = readiness_scores
+
+    if "embeddings" in stages:
+        _run_embeddings(tables, glossary_results)
 
     summary["tables_processed"] = len(tables) if tables else 0
     summary["sql_examples_validated"] = sum(1 for r in sql_results if r.validated)
