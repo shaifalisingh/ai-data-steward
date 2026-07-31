@@ -19,7 +19,6 @@ stage behind it, it doesn't belong in this score.
 """
 from steward import catalog_writeback as cw
 from steward.models import GenerationResult, OwnerRecommendation, SqlExampleResult, TableMetadata
-from steward.snowflake_client import connect
 
 WEIGHT_DESCRIPTION = 0.25
 WEIGHT_PII_COVERAGE = 0.25
@@ -71,6 +70,8 @@ def compute_and_store_readiness_scores(
     sql_results: list[SqlExampleResult],
     owner_recs: list[OwnerRecommendation],
 ) -> dict:
+    from steward.snowflake_client import connect
+
     sql_by_table = {(r.database_name, r.schema_name, r.table_name): r for r in sql_results}
     owner_by_table = {(r.database_name, r.schema_name, r.table_name): r for r in owner_recs}
 
